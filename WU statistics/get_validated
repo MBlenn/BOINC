@@ -1,4 +1,5 @@
 #!/bin/bash
+# v20261121 - Einstein fixed, now requires login credentials
 # v20250327 - fixed Yoyo support
 # v20241111 - WU length comparison now works with sub 1s tasks
 # v20240422 - support for Einstein added
@@ -94,25 +95,55 @@ if [[ ! $FULLURL =~ "einsteinathome" ]]; then
 		printfOffset=10
 	fi
 	
-	OS=$(cat /tmp/host_details | grep -A2 "Operating System" | sed 's/Operating System //' | grep -v "BOINC version" | xargs | cut -f1 -d[ | sed 's/ $//' )
+	OS=$(cat /tmp/host_details | grep -A2 "Operating System" | sed 's/Operating System //' \
+		| grep -v "BOINC version" | xargs | cut -f1 -d[ | sed 's/ $//' )
 	NUMPROC=$(cat /tmp/host_details | egrep "Number of processors|Number of CPUs" | awk '{ print $4 }')
 	if [[ ${APPID} != "" ]]; then
 		# APPID is set, get APP name
 		WORKUNIT_ID=$(head -1 /tmp/WU_all_data.raw | awk '{ print $2 }' | awk -F"]" '{ print $2 }')
-		application_name=$(lynx -nomargins -dont_wrap_pre --dump "${URL}workunit.php?wuid=${WORKUNIT_ID}" | awk '/application/ { $1=""; print $0 }' | sed 's/^ //')
+		application_name=$(lynx -nomargins -dont_wrap_pre --dump "${URL}workunit.php?wuid=${WORKUNIT_ID}" \
+			| awk '/application/ { $1=""; print $0 }' | sed 's/^ //')
 		printf "%-15s" "Application: ";             printf "%$((35+printfOffset))s" "${application_name}"; echo
 	fi
 else	
 	# Einstein
-	printfOffset=10
 	URL="https://einsteinathome.org/de/"
+	JAR=$(mktemp)
+	trap 'rm -f "$JAR"' EXIT
+
+	if [ -e ~/.einstein.login ]; then
+		source ~/.einstein.login
+	else
+		echo "~/.einstein.login doesn't exist"
+		echo "create and add valid credentials"
+		echo "EMAIL='boinc.email@email.com'"
+		echo "PASS='YourP4s5w0rdHere!'"
+		exit 1
+	fi
+	# 1. Get login page -> Session-Cookie + form_build_id
+	FBID=$(curl -sL -c "$JAR" -b "$JAR" "${URL}/user/login" | grep -oE '<input[^>]*form_build_id[^>]*>' | grep -oP 'value="\K[^"]+')
+
+	# 2. send login
+	curl -sL -c "$JAR" -b "$JAR" -o resp.html \
+  	--data-urlencode "email=$EMAIL" \
+  	--data-urlencode "pass=$PASS" \
+  	--data-urlencode "validation_source=user_login" \
+  	--data-urlencode "form_build_id=$FBID" \
+  	--data-urlencode "form_id=user_login" \
+  	--data-urlencode "op=Log in" \
+  	"${URL}/user/login"
+
+	printfOffset=10
 	HOSTID=$(echo "${FULLURL}" | awk -F"/" '{ print $6 }')
 	APPID=$(echo "${FULLURL}"| awk -F"/|?" '{ print $9 }')
 	OFFSET=0; 
 	MAXOFFSET=5
 	while [[ $OFFSET -lt $MAXOFFSET ]]; do
 		printf "$OFFSET ";
-		lynx -nomargins -dont_wrap_pre --dump "${URL}/host/${HOSTID}/tasks/4/${APPID}?page=${OFFSET}" | grep UTC | sed 's/UTC/UTC /g' | egrep -v "^Generated |Aborted|rogress|Redundant|waiting|pending|New|suppressed pending completion" > /tmp/WU_data.raw;
+		curl -sL -b "$JAR" "${URL}/host/${HOSTID}/tasks/4/${APPID}?page=${OFFSET}" \
+		| lynx -stdin -nomargins -dont_wrap_pre --dump \
+		| grep UTC | sed 's/UTC/UTC /g' \
+		| egrep -v "^Generated |Aborted|rogress|Redundant|waiting|pending|New|suppressed pending completion" > /tmp/WU_data.raw;
 		
 		WCL=$(wc -l /tmp/WU_data.raw | awk '{ print $1 }')
 		if [[ $WCL -eq 0 ]]; then 
@@ -145,11 +176,13 @@ else
     		fi;
 	done < /tmp/WU_all_data.raw
 
-	lynx -nomargins -dont_wrap_pre --dump "https://einsteinathome.org/de/host/${HOSTID}" > /tmp/host_details
+	curl -sL -b "$JAR" "${URL}/host/${HOSTID}" \
+	| lynx -stdin -nomargins -dont_wrap_pre --dump > /tmp/host_details
 
-	CPUstring=$(awk -F"CPU type: " '/CPU type/ { print $2 }' /tmp/host_details)
-	OS=$(awk -F"Operating system: " '/Operating system:/ { print $2 }' /tmp/host_details | cut -f1 -d[ | sed 's/ $//')
-	NUMPROC=$(awk -F ": " '/Number of processors/ { print $2 }' /tmp/host_details)
+	CPUstring=$(awk -F": " '/CPU type|CPU Typ/ { print $2 }' /tmp/host_details)
+	CoProc=$(awk -F": " '/Koprozessor/ { print $2 }' /tmp/host_details | sed 's/NVIDIA NVIDIA//' | sed 's/ driver//')
+	OS=$(awk -F": " '/Operating system:|Betriebssystem:/ { print $2 }' /tmp/host_details | cut -f1 -d[ | sed 's/ $//')
+	NUMPROC=$(awk -F ": " '/Number of processors|Anzahl der Prozessoren/ { print $2 }' /tmp/host_details)
 	if [[ ${CPUstring} =~ "AMD" ]]; then 
 		CPU=$(echo $CPUstring | awk -F"AuthenticAMD " '{ print $2 }' | cut -f1 -d[ | sed 's/ $//')
 	elif [[ ${CPUstring} =~ "GenuineIntel" ]]; then 
@@ -157,10 +190,15 @@ else
 	elif [[ ${CPUstring} =~ "ARM" ]]; then 
 		CPU=$CPUstring
 	fi
-	if [[ ${APPID} != "" ]]; then
+	if [[ ${APPID} != "0" ]]; then
 		# APPID is set, get APP name
 		WORKUNIT_ID=$(head -1 /tmp/WU_all_data.raw | awk '{ print $2 }' | awk -F"]" '{ print $2 }')
-		application_name=$(lynx -nomargins -dont_wrap_pre --dump "${URL}/workunit.php?wuid=${WORKUNIT_ID}" | awk '/Application:/ { $1=""; print $0 }' | sed 's/ //')
+		f_application_name() {
+			curl -sL -b "$JAR" "${URL}/workunit/${WORKUNIT_ID}" \
+			| lynx -stdin -nomargins -dont_wrap_pre --dump \
+			| awk '/Application:|Anwendung:/ { $1=""; print $0 }' | sed 's/ //'
+		}
+		application_name=$(f_application_name)
 		printf "%-15s" "Application: ";             printf "%$((35+printfOffset))s" "${application_name}"; echo
 	fi
 	# End of Einstein
@@ -187,6 +225,7 @@ COREPERDAY=$(echo "scale=1; (86400/$AVGTIME)*$AVGCREDIT" | bc -l | awk -F"." '{ 
 FULLSYSTEMPERDAY=$(echo "scale=1; ($NUMPROC*$COREPERDAY)" | bc -l | awk -F"." '{ print $1 }')
 
 printf "%-5s" "CPU:";				printf "%$((45+printfOffset))s" "${CPU}"; echo
+printf "%-5s" "GPU:";				printf "%$((45+printfOffset))s" "${CoProc}"; echo
 printf "%-5s" "OS:";				printf "%$((45+printfOffset))s" "${OS}"; echo
 printf "%-30s" "Results fetched: ";		printf "%$((20+printfOffset))s" ${RESULTS}; echo
 printf "%-30s" "Average duration (s): ";	printf "%$((20+printfOffset))s" ${AVGTIME}; echo
