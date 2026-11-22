@@ -1,4 +1,5 @@
 #!/bin/bash
+# v20261122 - Einstein: fetch last validated WUs to get a more up-to-date view
 # v20261121 - Einstein fixed, now requires login credentials
 # v20250327 - fixed Yoyo support
 # v20241111 - WU length comparison now works with sub 1s tasks
@@ -140,7 +141,7 @@ else
 	MAXOFFSET=5
 	while [[ $OFFSET -lt $MAXOFFSET ]]; do
 		printf "$OFFSET ";
-		curl -sL -b "$JAR" "${URL}/host/${HOSTID}/tasks/4/${APPID}?page=${OFFSET}" \
+		curl -sL -b "$JAR" "${URL}/host/${HOSTID}/tasks/4/${APPID}?page=${OFFSET}&sort=desc&order=Sent" \
 		| lynx -stdin -nomargins -dont_wrap_pre --dump \
 		| grep UTC | sed 's/UTC/UTC /g' \
 		| egrep -v "^Generated |Aborted|rogress|Redundant|waiting|pending|New|suppressed pending completion" > /tmp/WU_data.raw;
