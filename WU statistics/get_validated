@@ -1,4 +1,5 @@
 #!/bin/bash
+# v20261123 - BOINC >= 1.6.2: auth cookie from account file for results/host/workunit pages, core reporting fixed
 # v20261122 - Einstein: fetch last validated WUs to get a more up-to-date view
 # v20261121 - Einstein fixed, now requires login credentials
 # v20250327 - fixed Yoyo support
@@ -14,6 +15,11 @@ if [ -z $1 ]; then
 else
 	FULLURL="$1";
 fi
+
+#
+# BOINC directory
+#
+BoincDir=/var/lib/boinc-client
 
 #
 # Change MAXOFFSET to download more WUs 
@@ -38,10 +44,32 @@ if [[ ! $FULLURL =~ "einsteinathome" ]]; then
 	HOSTID=$(echo "${FULLURL}" | awk -F"hostid=" '{ print $2 }' | awk -F\& '{ print $1 }')
 	APPID=$(echo "${FULLURL}"| awk -F"appid=" '{ print $2 }' | awk -F\& '{ print $1 }')
 
+
+	# Account-Key (authenticator) aus dem BOINC-Account-File lesen.
+	# Ab Server 1.6.2 (REQUIRE_LOGIN) noetig, schadet bei aelteren Servern nicht.
+	# Dateiname: account_<master-url ohne Schema, '/' -> '_'>.xml
+	CURL=(curl -s)
+	AccountXml="account_$(echo "${URL}" | sed -E 's#^https?://##; s#/+$##; s#/#_#g').xml"
+	if [[ ! -r ${BoincDir}/${AccountXml} ]]; then
+		# Fallback: Account-File ueber den Hostnamen suchen (z.B. www. vs. ohne)
+		ProjectHost=$(echo "${URL}" | sed -E 's#^https?://(www\.)?##; s#/.*##')
+		AccountXml=$(cd ${BoincDir} && grep -l "<master_url>.*${ProjectHost}" account_*.xml 2>/dev/null | head -1)
+	fi
+	if [[ -n ${AccountXml} && -r ${BoincDir}/${AccountXml} ]]; then
+		Authenticator=$(awk -F"<|>" '/<authenticator>/ { print $3 }' "${BoincDir}/${AccountXml}")
+		CURL+=(-b "auth=${Authenticator}")
+		echo "Using authenticator from ${AccountXml}"
+	else
+		echo "No readable account file for ${URL} in ${BoincDir}, trying without login"
+	fi
+
 	OFFSET=0; 
 	while [[ $OFFSET -lt $MAXOFFSET ]]; do
 		printf "$OFFSET ";
-		lynx -nomargins -dont_wrap_pre --dump "${URL}results.php?offset=${OFFSET}&hostid=${HOSTID}&state=4&appid=${APPID}" | grep UTC | sed 's/UTC/UTC /g' | egrep -v "^Generated |Aborted|rogress|Redundant|waiting|pending|New|suppressed pending completion" > /tmp/WU_data.raw;
+		"${CURL[@]}" "${URL}results.php?offset=${OFFSET}&hostid=${HOSTID}&state=4&appid=${APPID}" \
+		| lynx -stdin -nomargins -dont_wrap_pre --dump \
+		| grep UTC | sed 's/UTC/UTC /g' \
+		| egrep -v "^Generated |Aborted|rogress|Redundant|waiting|pending|New|suppressed pending completion" > /tmp/WU_data.raw;
 		WCL=$(wc -l /tmp/WU_data.raw | awk '{ print $1 }')
 		if [[ $WCL -eq 0 ]]; then 
 			OFFSET=$MAXOFFSET
@@ -85,8 +113,10 @@ if [[ ! $FULLURL =~ "einsteinathome" ]]; then
         		echo "${T2} ${GRANTED}" >> /tmp/WU_runtime_granted;
     		fi;
 	done < /tmp/WU_all_data.raw
-	lynx -nomargins -dont_wrap_pre --dump "${URL}show_host_detail.php?hostid=${HOSTID}" > /tmp/host_details
+	"${CURL[@]}" "${URL}show_host_detail.php?hostid=${HOSTID}" \
+		| lynx -stdin -nomargins -dont_wrap_pre --dump > /tmp/host_details
 	CPUstring=$(cat /tmp/host_details | grep -A1 "CPU type" | xargs )
+	#CPUstring=$(cat /tmp/host_details | grep "CPU type" | xargs )
 	if [[ ${CPUstring} =~ "AMD" ]]; then 
 		CPU=$(echo $CPUstring | awk -F"AuthenticAMD " '{ print $2 }' | cut -f1 -d[ | sed 's/ $//')
 	elif [[ ${CPUstring} =~ "GenuineIntel" ]]; then 
@@ -98,11 +128,11 @@ if [[ ! $FULLURL =~ "einsteinathome" ]]; then
 	
 	OS=$(cat /tmp/host_details | grep -A2 "Operating System" | sed 's/Operating System //' \
 		| grep -v "BOINC version" | xargs | cut -f1 -d[ | sed 's/ $//' )
-	NUMPROC=$(cat /tmp/host_details | egrep "Number of processors|Number of CPUs" | awk '{ print $4 }')
+	NUMPROC=$(cat /tmp/host_details | egrep "Number of processors|Number of CPUs|Number of cores" | awk '{ print $4 }')
 	if [[ ${APPID} != "" ]]; then
 		# APPID is set, get APP name
 		WORKUNIT_ID=$(head -1 /tmp/WU_all_data.raw | awk '{ print $2 }' | awk -F"]" '{ print $2 }')
-		application_name=$(lynx -nomargins -dont_wrap_pre --dump "${URL}workunit.php?wuid=${WORKUNIT_ID}" \
+		application_name=$("${CURL[@]}" "${URL}workunit.php?wuid=${WORKUNIT_ID}" | lynx -stdin -nomargins -dont_wrap_pre --dump \
 			| awk '/application/ { $1=""; print $0 }' | sed 's/^ //')
 		printf "%-15s" "Application: ";             printf "%$((35+printfOffset))s" "${application_name}"; echo
 	fi
