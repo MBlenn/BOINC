@@ -1,5 +1,7 @@
 #!/bin/bash
 #
+# v20261210 
+#	- list out (-l) BOINC instances in parallel sub shells to reduce execution time
 # v20250508
 #	- if boinc exe exists in instance directory, use it instead of the one in PATH	
 # v20240507
@@ -259,7 +261,7 @@ list_instance() {
 
     printf "%-12s" "$INSTANCE_DIR";
     printf "%-20s" "$DEVICE_NAME"
-    if [[ $(ps -ef | grep -v grep | grep "\-\-dir ${INSTANCE_HOME}/${INSTANCE_DIR} --gui_rpc_port ${INSTANCE_PORT}") || $(ps -ef | grep -v grep | grep "allow_remote_gui_rpc --gui_rpc_port ${INSTANCE_PORT}") || ${INSTANCE_PORT} == "31416" ]]; then
+    if [[ $(pgrep -f -- "\-\-dir ${INSTANCE_HOME}/${INSTANCE_DIR} --gui_rpc_port ${INSTANCE_PORT}") || $(pgrep -f -- "allow_remote_gui_rpc --gui_rpc_port ${INSTANCE_PORT}") || ${INSTANCE_PORT} == "31416" ]]; then
 		cd ${INSTANCE_HOME}/${INSTANCE_DIR}
         if [[ ${INSTANCE_PORT} == "31416" ]]; then
 			PID=$(ps -ef | grep -v grep | grep /usr/bin/boinc | awk '{ print $2 }' | head -1)
@@ -282,6 +284,7 @@ list_instance() {
         RC_CONNCHECK=$(${BOINCCMD} --get_host_info 2>/dev/null 1>/dev/null; echo $?)
         if [[ $RC_CONNCHECK == "0" ]]; then
 			CPU_alloc=0.00
+			NUM_CPU_alloc="0"
             NUM_ACTIVE_WU="0"
             CC_STATUS=$($BOINCCMD --get_cc_status)
             TASKS=$($BOINCCMD --get_tasks)
@@ -297,7 +300,7 @@ list_instance() {
             NUM_ACTIVE_WU=$(echo "${TASKS}" | grep -c "active_task_state: EXECUTING")
             NUM_UPL_WU=$(echo "${TASKS}" | grep -c "  state: uploading")
             NUM_RTR_WU=$(echo "${TASKS}" | grep -c "ready to report: yes")
-            NUM_READY_WU=$(echo ${NUM_WUS}-${NUM_ACTIVE_WU}-${NUM_UPL_WU}-${NUM_RTR_WU} |bc)
+            NUM_READY_WU=$((NUM_WUS-NUM_ACTIVE_WU-NUM_UPL_WU-NUM_RTR_WU))
             NCPUS=$(awk -F"<|>" '/ncpus/ {print $3 }' ${INSTANCE_HOME}/${INSTANCE_DIR}/cc_config.xml)
 			if [ -f ${INSTANCE_HOME}/${INSTANCE_DIR}/instance_purpose ]; then
 				INSTANCE_PURPOSE=$(cat ${INSTANCE_HOME}/${INSTANCE_DIR}/instance_purpose)
@@ -327,6 +330,11 @@ list_instance() {
             printf "%-19s" "${BOINCMGR}"
 			printf "%-30s" "${INSTANCE_PURPOSE}"
             echo
+
+        # Hand counts to instance_list for the totals line (set only in parallel mode)
+        if [ -n "${LIST_STATS_FILE:-}" ]; then
+        	echo "${NUM_PROJECTS} ${NUM_WUS} ${NUM_READY_WU} ${NUM_DL_WU} ${NUM_ACTIVE_WU} ${NUM_UPL_WU} ${NUM_RTR_WU} ${NUM_CPU_alloc}" >> ${LIST_STATS_FILE}
+        fi
 
         elif [[ $RC_CONNCHECK == "1" ]]; then
             if [ -f gui_rpc_auth.cfg ]; then
@@ -374,41 +382,42 @@ instance_list() {
 	#
 	instance_list_header
 
-	TOTAL_WU=0
-	TOTAL_READY=0
-	TOTAL_DL=0
-	TOTAL_ACT=0
-	TOTAL_UPL=0
-	TOTAL_RTR=0
-	TOTAL_CPU_ALLOC="0"
+	#
+	# Query all instances in parallel: each instance gets its own background
+	# subshell writing output and stats to a temp file, so the total runtime is
+	# roughly that of the slowest single instance instead of the sum of all.
+	#
+	LIST_TMPDIR=$(mktemp -d)
+	INSTANCE_ORDER=()
+	for INSTANCE_DIR in $(ls ${INSTANCE_HOME} | egrep "boinc_[$BOINC_PORT_RANGE]"); do
+		INSTANCE_ORDER+=("${INSTANCE_DIR}")
+		(
+			LIST_STATS_FILE="${LIST_TMPDIR}/${INSTANCE_DIR}.stats"
+			list_instance "${INSTANCE_DIR}" > "${LIST_TMPDIR}/${INSTANCE_DIR}.out"
+		) &
+	done
+	wait
+
+	for INSTANCE_DIR in "${INSTANCE_ORDER[@]}"; do
+		cat "${LIST_TMPDIR}/${INSTANCE_DIR}.out" 2>/dev/null
+	done
 
 	#
-	# Cycle through all instances and display them via list_instance
-	#	
-	for INSTANCE_DIR in $(ls ${INSTANCE_HOME} | egrep "boinc_[$BOINC_PORT_RANGE]"); do 
-        NUM_WUS="0"
-        NUM_READY_WU="0"
-        NUM_ACTIVE_WU="0"
-        NUM_DL_WU="0"
-		NUM_CPU_alloc="0"
-        NUM_DL_WU_PEND="0"
-		NUM_UPL_WU="0"
-		NUM_RTR_WU="0"
-
-		list_instance ${INSTANCE_DIR}
-		TOTAL_CPU_ALLOC=$(echo "${TOTAL_CPU_ALLOC}+${NUM_CPU_alloc}" | bc -l )
-		TOTAL_WU=$((${TOTAL_WU}+${NUM_WUS}))
-		TOTAL_READY=$((${TOTAL_READY}+${NUM_READY_WU}))
-		TOTAL_DL=$((${TOTAL_DL}+${NUM_DL_WU}))
-		TOTAL_ACT=$((${TOTAL_ACT}+${NUM_ACTIVE_WU}))
-		TOTAL_UPL=$((${TOTAL_UPL}+${NUM_UPL_WU}))
-		TOTAL_RTR=$((${TOTAL_RTR}+${NUM_RTR_WU}))
-	done
+	# Totals from collected per-instance stats
+	# (stats columns: PRJ WUs READY DL ACT UPL RTR CPUalloc)
+	#
+	read TOTAL_WU TOTAL_READY TOTAL_DL TOTAL_ACT TOTAL_UPL TOTAL_RTR TOTAL_CPU_ALLOC <<< $(awk '
+		{ w+=$2; r+=$3; d+=$4; a+=$5; u+=$6; t+=$7; c+=$8 }
+		END { printf "%d %d %d %d %d %d %.2f", w, r, d, a, u, t, c }' ${LIST_TMPDIR}/*.stats 2>/dev/null)
+	TOTAL_WU=${TOTAL_WU:-0}; TOTAL_READY=${TOTAL_READY:-0}; TOTAL_DL=${TOTAL_DL:-0}
+	TOTAL_ACT=${TOTAL_ACT:-0}; TOTAL_UPL=${TOTAL_UPL:-0}; TOTAL_RTR=${TOTAL_RTR:-0}
+	TOTAL_CPU_ALLOC=${TOTAL_CPU_ALLOC:-"0.00"}
+	rm -rf ${LIST_TMPDIR}
 
 	TIME=$(date "+%H:%M:%S")
 	MEMUSE=$(echo "scale=1; $(free | awk '/Mem:/ { print 100"*"$3"/"$2 }')" | bc -l)
-	#printf "%-89s" "Load average (@${TIME}): $(awk '{ print $1"/"$2"/"$3 }' /proc/loadavg), Memory: ${MEMUSE}%";
 	printf "%-75s" "time: ${TIME}, load average: $(awk '{ print $1"/"$2"/"$3 }' /proc/loadavg), memory: ${MEMUSE}%";
+
 	printf "%10s" "${TOTAL_CPU_ALLOC}";
 
     printf "%10s" "";
@@ -416,7 +425,6 @@ instance_list() {
 	printf "%5s" "${TOTAL_WU}";
 	printf "%6s" "${TOTAL_READY}";
 	printf "%4s" "${TOTAL_DL}";
-    #printf "%1s" "*";
 	printf "%5s" "${TOTAL_ACT}";
 	printf "%5s" "${TOTAL_UPL}";
 	printf "%5s" "${TOTAL_RTR}";
@@ -1062,7 +1070,7 @@ if [ -e ${INSTALL_ROOT} ]; then
         cd ${INSTALL_ROOT}
 else
         if [[ ! $0 =~ ${PARENT_COMMAND} ]]; then
-        	echo "Initialize environment first to set up directories, etc..."
+        	echo "Initialise environment first to set up directories, etc..."
 		echo
 	fi
 fi
